@@ -1,0 +1,396 @@
+---
+
+---
+
+<html lang="en">
+	<head>
+		<meta charset="utf-8" />
+		<link rel="icon" type="image/svg+xml" href="/favicon.svg" />
+		<meta name="viewport" content="width=device-width" />
+		<title>BTCUSDT Time &amp; Sales</title>
+	</head>
+	<body>
+		<header>
+			<h1>BTCUSDT <span class="dim">Time &amp; Sales</span></h1>
+			<div class="status">
+				<span id="status-binance-spot" class="badge off">Binance Spot</span>
+				<span id="status-binance-perp" class="badge off">Binance Perp</span>
+				<span id="status-bybit-spot" class="badge off">Bybit Spot</span>
+				<span id="status-bybit-perp" class="badge off">Bybit Perp</span>
+			</div>
+		</header>
+
+		<div class="panels">
+			<section class="panel">
+				<div class="panel-header">
+					<span class="panel-label binance-spot">Binance Spot</span>
+					<span class="trade-count" id="count-binance-spot">0</span>
+				</div>
+				<div class="table-wrap">
+					<table>
+						<thead><tr><th>Time</th><th class="r">Price</th><th class="r">Size</th><th>Side</th></tr></thead>
+						<tbody id="tape-binance-spot"></tbody>
+					</table>
+				</div>
+			</section>
+
+			<section class="panel">
+				<div class="panel-header">
+					<span class="panel-label binance-perp">Binance Perp</span>
+					<span class="trade-count" id="count-binance-perp">0</span>
+				</div>
+				<div class="table-wrap">
+					<table>
+						<thead><tr><th>Time</th><th class="r">Price</th><th class="r">Size</th><th>Side</th></tr></thead>
+						<tbody id="tape-binance-perp"></tbody>
+					</table>
+				</div>
+			</section>
+
+			<section class="panel">
+				<div class="panel-header">
+					<span class="panel-label bybit-spot">Bybit Spot</span>
+					<span class="trade-count" id="count-bybit-spot">0</span>
+				</div>
+				<div class="table-wrap">
+					<table>
+						<thead><tr><th>Time</th><th class="r">Price</th><th class="r">Size</th><th>Side</th></tr></thead>
+						<tbody id="tape-bybit-spot"></tbody>
+					</table>
+				</div>
+			</section>
+
+			<section class="panel">
+				<div class="panel-header">
+					<span class="panel-label bybit-perp">Bybit Perp</span>
+					<span class="trade-count" id="count-bybit-perp">0</span>
+				</div>
+				<div class="table-wrap">
+					<table>
+						<thead><tr><th>Time</th><th class="r">Price</th><th class="r">Size</th><th>Side</th></tr></thead>
+						<tbody id="tape-bybit-perp"></tbody>
+					</table>
+				</div>
+			</section>
+		</div>
+
+		<script>
+			const MAX_ROWS = 200;
+
+			const feedIds = ["binance-spot", "binance-perp", "bybit-spot", "bybit-perp"] as const;
+			type FeedId = (typeof feedIds)[number];
+
+			const feeds = Object.fromEntries(
+				feedIds.map((id) => [
+					id,
+					{
+						tape: document.getElementById(`tape-${id}`) as HTMLTableSectionElement,
+						status: document.getElementById(`status-${id}`)!,
+						count: document.getElementById(`count-${id}`)!,
+						total: 0,
+					},
+				])
+			) as Record<FeedId, { tape: HTMLTableSectionElement; status: HTMLElement; count: HTMLElement; total: number }>;
+
+			interface Trade {
+				time: number;
+				price: string;
+				size: string;
+				side: "buy" | "sell";
+			}
+
+			function formatTime(ts: number): string {
+				const d = new Date(ts);
+				return d.toLocaleTimeString("en-US", {
+					hour12: false,
+					hour: "2-digit",
+					minute: "2-digit",
+					second: "2-digit",
+					fractionalSecondDigits: 3,
+				} as Intl.DateTimeFormatOptions);
+			}
+
+			function addTrade(feedId: FeedId, t: Trade) {
+				const feed = feeds[feedId];
+				const row = document.createElement("tr");
+				row.className = t.side;
+				row.innerHTML = `
+					<td class="mono">${formatTime(t.time)}</td>
+					<td class="mono r">${t.price}</td>
+					<td class="mono r">${t.size}</td>
+					<td class="side-cell">${t.side.toUpperCase()}</td>
+				`;
+				feed.tape.prepend(row);
+				feed.total++;
+				feed.count.textContent = feed.total.toLocaleString();
+				while (feed.tape.rows.length > MAX_ROWS) {
+					feed.tape.deleteRow(feed.tape.rows.length - 1);
+				}
+			}
+
+			const backoff: Record<string, number> = {};
+
+			function reconnect(feedId: string, fn: () => void) {
+				const delay = backoff[feedId] = Math.min((backoff[feedId] || 1000) * 2, 30000);
+				setTimeout(fn, delay);
+			}
+
+			function setStatus(feedId: FeedId, online: boolean) {
+				const el = feeds[feedId].status;
+				if (online) {
+					el.classList.replace("off", "on");
+					backoff[feedId] = 0;
+				} else {
+					el.classList.replace("on", "off");
+				}
+			}
+
+			// --- Binance Spot (via local proxy) ---
+			function connectBinanceSpot() {
+				const ws = new WebSocket("ws://localhost:8765/binance-spot");
+				ws.onopen = () => setStatus("binance-spot", true);
+				ws.onmessage = (ev) => {
+					const d = JSON.parse(ev.data);
+					addTrade("binance-spot", {
+						time: d.T,
+						price: parseFloat(d.p).toFixed(2),
+						size: parseFloat(d.q).toFixed(5),
+						side: d.m ? "sell" : "buy",
+					});
+				};
+				ws.onclose = () => { setStatus("binance-spot", false); reconnect("binance-spot", connectBinanceSpot); };
+				ws.onerror = () => ws.close();
+			}
+
+			// --- Binance Perp (via local proxy) ---
+			function connectBinancePerp() {
+				const ws = new WebSocket("ws://localhost:8765/binance-perp");
+				ws.onopen = () => setStatus("binance-perp", true);
+				ws.onmessage = (ev) => {
+					const d = JSON.parse(ev.data);
+					addTrade("binance-perp", {
+						time: d.T,
+						price: parseFloat(d.p).toFixed(2),
+						size: parseFloat(d.q).toFixed(5),
+						side: d.m ? "sell" : "buy",
+					});
+				};
+				ws.onclose = () => { setStatus("binance-perp", false); reconnect("binance-perp", connectBinancePerp); };
+				ws.onerror = () => ws.close();
+			}
+
+			// --- Bybit Spot ---
+			function connectBybitSpot() {
+				const ws = new WebSocket("wss://stream.bybit.com/v5/public/spot");
+				ws.onopen = () => {
+					setStatus("bybit-spot", true);
+					ws.send(JSON.stringify({ op: "subscribe", args: ["publicTrade.BTCUSDT"] }));
+				};
+				ws.onmessage = (ev) => {
+					const msg = JSON.parse(ev.data);
+					if (msg.topic !== "publicTrade.BTCUSDT") return;
+					for (const d of msg.data) {
+						addTrade("bybit-spot", {
+							time: d.T,
+							price: parseFloat(d.p).toFixed(2),
+							size: parseFloat(d.v).toFixed(5),
+							side: d.S === "Buy" ? "buy" : "sell",
+						});
+					}
+				};
+				ws.onclose = () => { setStatus("bybit-spot", false); reconnect("bybit-spot", connectBybitSpot); };
+				ws.onerror = () => ws.close();
+			}
+
+			// --- Bybit Perp (Linear) ---
+			function connectBybitPerp() {
+				const ws = new WebSocket("wss://stream.bybit.com/v5/public/linear");
+				ws.onopen = () => {
+					setStatus("bybit-perp", true);
+					ws.send(JSON.stringify({ op: "subscribe", args: ["publicTrade.BTCUSDT"] }));
+				};
+				ws.onmessage = (ev) => {
+					const msg = JSON.parse(ev.data);
+					if (msg.topic !== "publicTrade.BTCUSDT") return;
+					for (const d of msg.data) {
+						addTrade("bybit-perp", {
+							time: d.T,
+							price: parseFloat(d.p).toFixed(2),
+							size: parseFloat(d.v).toFixed(5),
+							side: d.S === "Buy" ? "buy" : "sell",
+						});
+					}
+				};
+				ws.onclose = () => { setStatus("bybit-perp", false); reconnect("bybit-perp", connectBybitPerp); };
+				ws.onerror = () => ws.close();
+			}
+
+			connectBinanceSpot();
+			connectBinancePerp();
+			connectBybitSpot();
+			connectBybitPerp();
+		</script>
+
+		<style>
+			:root {
+				--bg: #0a0a0f;
+				--surface: #12121a;
+				--border: #1e1e2e;
+				--text: #c8c8d0;
+				--dim: #5a5a6e;
+				--green: #00e676;
+				--red: #ff1744;
+				--green-bg: rgba(0, 230, 118, 0.06);
+				--red-bg: rgba(255, 23, 68, 0.06);
+			}
+
+			* { margin: 0; padding: 0; box-sizing: border-box; }
+
+			body {
+				background: var(--bg);
+				color: var(--text);
+				font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+				font-size: 13px;
+				height: 100vh;
+				display: flex;
+				flex-direction: column;
+				overflow: hidden;
+			}
+
+			header {
+				display: flex;
+				align-items: center;
+				justify-content: space-between;
+				padding: 10px 16px;
+				border-bottom: 1px solid var(--border);
+				background: var(--surface);
+				flex-shrink: 0;
+			}
+
+			h1 { font-size: 15px; font-weight: 600; letter-spacing: 0.5px; }
+			.dim { color: var(--dim); font-weight: 400; }
+
+			.status { display: flex; gap: 6px; flex-wrap: wrap; }
+
+			.badge {
+				font-size: 10px;
+				padding: 3px 8px;
+				border-radius: 4px;
+				font-weight: 500;
+				text-transform: uppercase;
+				letter-spacing: 0.5px;
+			}
+			.badge.off { background: rgba(255, 255, 255, 0.04); color: var(--dim); }
+			.badge.on { background: rgba(0, 230, 118, 0.12); color: var(--green); }
+
+			/* --- 2x2 grid --- */
+			.panels {
+				flex: 1;
+				display: grid;
+				grid-template-columns: 1fr 1fr;
+				grid-template-rows: 1fr 1fr;
+				min-height: 0;
+			}
+
+			.panel {
+				display: flex;
+				flex-direction: column;
+				border-right: 1px solid var(--border);
+				border-bottom: 1px solid var(--border);
+				min-height: 0;
+			}
+			.panel:nth-child(2n) { border-right: none; }
+			.panel:nth-child(n+3) { border-bottom: none; }
+
+			.panel-header {
+				display: flex;
+				align-items: center;
+				justify-content: space-between;
+				padding: 6px 10px;
+				background: var(--surface);
+				border-bottom: 1px solid var(--border);
+				flex-shrink: 0;
+			}
+
+			.panel-label {
+				font-size: 11px;
+				font-weight: 600;
+				text-transform: uppercase;
+				letter-spacing: 0.8px;
+				padding: 2px 8px;
+				border-radius: 3px;
+			}
+			.panel-label.binance-spot {
+				background: rgba(243, 186, 47, 0.12);
+				color: #f3ba2f;
+			}
+			.panel-label.binance-perp {
+				background: rgba(243, 186, 47, 0.08);
+				color: #d4a328;
+				border: 1px solid rgba(243, 186, 47, 0.2);
+			}
+			.panel-label.bybit-spot {
+				background: rgba(247, 147, 26, 0.12);
+				color: #f7931a;
+			}
+			.panel-label.bybit-perp {
+				background: rgba(130, 87, 229, 0.12);
+				color: #a78bfa;
+			}
+
+			.trade-count {
+				font-family: "SF Mono", "Cascadia Code", "JetBrains Mono", Consolas, monospace;
+				font-size: 11px;
+				color: var(--dim);
+			}
+
+			.table-wrap {
+				flex: 1;
+				overflow-y: auto;
+				overflow-x: hidden;
+				min-height: 0;
+			}
+
+			table { width: 100%; border-collapse: collapse; table-layout: fixed; }
+			thead { position: sticky; top: 0; z-index: 1; }
+
+			th {
+				background: var(--surface);
+				color: var(--dim);
+				font-size: 10px;
+				font-weight: 500;
+				text-transform: uppercase;
+				letter-spacing: 0.8px;
+				padding: 5px 10px;
+				text-align: left;
+				border-bottom: 1px solid var(--border);
+			}
+			th.r, td.r { text-align: right; }
+
+			td {
+				padding: 3px 10px;
+				border-bottom: 1px solid rgba(255, 255, 255, 0.02);
+				white-space: nowrap;
+			}
+
+			.mono {
+				font-family: "SF Mono", "Cascadia Code", "JetBrains Mono", Consolas, monospace;
+				font-size: 11.5px;
+			}
+
+			tr.buy { background: var(--green-bg); }
+			tr.sell { background: var(--red-bg); }
+			tr.buy .side-cell { color: var(--green); font-weight: 600; font-size: 10px; }
+			tr.sell .side-cell { color: var(--red); font-weight: 600; font-size: 10px; }
+			tr.buy .r { color: var(--green); }
+			tr.sell .r { color: var(--red); }
+
+			tr { animation: flash 0.3s ease-out; }
+			@keyframes flash { from { opacity: 0.6; } to { opacity: 1; } }
+
+			.table-wrap::-webkit-scrollbar { width: 5px; }
+			.table-wrap::-webkit-scrollbar-track { background: transparent; }
+			.table-wrap::-webkit-scrollbar-thumb { background: var(--border); border-radius: 3px; }
+		</style>
+	</body>
+</html>
